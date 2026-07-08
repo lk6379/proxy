@@ -255,6 +255,14 @@ test("rewrites HTML resource attributes through the proxy", () => {
   assert.match(rewritten, /setAttribute/);
   assert.match(rewritten, /WxLogin/);
   assert.match(rewritten, /redirect_uri/);
+  assert.match(rewritten, /a\.host===location\.host/);
+  assert.match(rewritten, /a\.pathname===c\.proxyPath/);
+  assert.match(rewritten, /sendBeacon/);
+  assert.match(rewritten, /location\.pathname===c\.proxyPath/);
+  assert.match(rewritten, /history\.replaceState\(history\.state,document\.title,iu\.pathname\+iu\.search\+iu\.hash\)/);
+  assert.match(rewritten, /data-proxy-navigation/);
+  assert.match(rewritten, /addEventListener\("click"/);
+  assert.match(rewritten, /requestSubmit/);
 });
 
 test("leaves direct third-party login hosts unproxied", () => {
@@ -396,6 +404,55 @@ test("maps history-style local paths back to the upstream origin", async () => {
     assert.equal(qrResponse.status, 200);
     assert.deepEqual(await qrResponse.json(), { qr: "ok" });
     assert.equal(qrRequestUrl, "/api/qr-code");
+  } finally {
+    await close(server);
+    await close(upstream);
+  }
+});
+
+test("normalizes local proxy target URLs from proxied pages", async () => {
+  let filterRequestUrl = "";
+  const upstream = http.createServer((req, res) => {
+    if (req.url === "/dashboard") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("<html><head></head><body>dashboard</body></html>");
+      return;
+    }
+
+    if (req.url === "/conduit/filter") {
+      filterRequestUrl = req.url;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end("missing");
+  });
+
+  const upstreamBaseUrl = await listen(upstream);
+  const upstreamPort = new URL(upstreamBaseUrl).port;
+  const server = createTestServer({
+    resolveAddress: () => ({ address: "127.0.0.1", family: 4 })
+  });
+  const baseUrl = await listen(server);
+
+  try {
+    const pageTarget = `http://public.test:${upstreamPort}/dashboard`;
+    const pageResponse = await fetch(`${baseUrl}/proxy?url=${encodeURIComponent(pageTarget)}`);
+    assert.equal(pageResponse.status, 200);
+    await pageResponse.text();
+
+    const localTarget = "http://127.0.0.1/conduit/filter";
+    const filterResponse = await fetch(`${baseUrl}/proxy?url=${encodeURIComponent(localTarget)}`, {
+      headers: {
+        referer: `${baseUrl}/proxy?url=${encodeURIComponent(pageTarget)}`
+      }
+    });
+
+    assert.equal(filterResponse.status, 200);
+    assert.deepEqual(await filterResponse.json(), { ok: true });
+    assert.equal(filterRequestUrl, "/conduit/filter");
   } finally {
     await close(server);
     await close(upstream);
