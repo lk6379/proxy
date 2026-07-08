@@ -61,7 +61,7 @@ Environment variables:
 
 ## Behavior
 
-- Supports `GET` and `HEAD`.
+- Supports `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, and `DELETE`.
 - Supports only `http://` and `https://` targets.
 - Returns JSON errors with stable `code` values.
 - Adds an `x-request-id` response header to every request.
@@ -72,8 +72,8 @@ Environment variables:
 - Infers same-origin relative requests from a `/proxy?url=...` `Referer` header.
 - Follows redirects up to `MAX_REDIRECTS`.
 - Retries transient DNS lookup failures before returning `dns_failed`.
-- Strips request `Cookie` and `Authorization` headers.
-- Strips response `Set-Cookie` headers.
+- Forwards request `Cookie` and `Authorization` headers so login flows work.
+- Forwards response `Set-Cookie` headers so upstream sessions are preserved.
 - Blocks loopback, private, link-local, carrier-grade NAT, multicast, and IPv6 local ranges.
 
 ## Web Page Proxy Limits
@@ -84,13 +84,29 @@ and CSS `@import`.
 
 It does not fully emulate a browser-side reverse proxy. Complex sites can still
 break when they build URLs in JavaScript, use strict client-side security
-checks, depend on cookies/login state, use WebSockets, or fetch APIs from
-runtime-generated URLs.
+checks, use WebSockets, or fetch APIs from runtime-generated URLs.
 
 For requests such as `/api/...` or `/_next/...` that are triggered by a proxied
 page, the proxy can infer the upstream origin from the request's `Referer`
 header when that referer is a `/proxy?url=...` page. This improves dynamic pages
 but does not make login flows or cookie-backed sessions fully supported.
+
+## Login Support
+
+The proxy forwards request bodies, `Cookie`/`Authorization` headers, and
+`Set-Cookie` responses, so cookie-backed login flows generally work: submit a
+login form through `/proxy?url=...`, the upstream `Set-Cookie` reaches your
+browser, and subsequent proxied requests carry that cookie back to the upstream.
+
+Caveats:
+
+- Redirects do not replay request bodies (the body is dropped on redirect, like
+  an HTTP `303`). `307`/`308` redirects that require resending a body are not
+  supported.
+- The proxy now holds and forwards your session cookies and credentials. Treat
+  it as part of your trust boundary; restrict network access accordingly.
+- Sites that build URLs in JavaScript or enforce strict client-side checks may
+  still break regardless of login support.
 
 ## Error Responses
 
@@ -116,6 +132,7 @@ Common error codes:
 | `upstream_connect_failed` | The proxy could not connect to the upstream target |
 | `upstream_timeout` | The upstream request timed out |
 | `response_too_large` | The upstream response exceeded `MAX_BYTES` |
+| `request_too_large` | The request body exceeded `MAX_BYTES` |
 | `method_not_allowed` | The HTTP method is not supported |
 | `not_found` | The local proxy path does not exist |
 

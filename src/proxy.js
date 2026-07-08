@@ -27,14 +27,21 @@ const HOP_BY_HOP_HEADERS = new Set([
 
 const BLOCKED_RESPONSE_HEADERS = new Set([
   "content-security-policy",
-  "content-security-policy-report-only",
-  "set-cookie",
-  "set-cookie2"
+  "content-security-policy-report-only"
 ]);
 
 const REWRITABLE_CONTENT_TYPES = new Set([
   "text/css",
   "text/html"
+]);
+
+const ALLOWED_METHODS = new Set([
+  "GET",
+  "HEAD",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE"
 ]);
 
 class HttpError extends Error {
@@ -247,12 +254,7 @@ function sanitizeRequestHeaders(headers) {
 
   for (const [name, value] of Object.entries(headers)) {
     const lowerName = name.toLowerCase();
-    if (
-      HOP_BY_HOP_HEADERS.has(lowerName) ||
-      lowerName === "host" ||
-      lowerName === "cookie" ||
-      lowerName === "authorization"
-    ) {
+    if (HOP_BY_HOP_HEADERS.has(lowerName) || lowerName === "host") {
       continue;
     }
 
@@ -288,7 +290,7 @@ function getContentType(headers) {
 }
 
 function shouldRewriteBody(req, upstreamRes) {
-  if (req.method !== "GET") {
+  if (req.method !== "GET" && req.method !== "POST") {
     return false;
   }
 
@@ -408,6 +410,47 @@ function rewriteBody(body, contentType, baseUrl) {
   }
 
   return body;
+}
+
+function readRequestBody(req, maxBytes) {
+  const method = req.method.toUpperCase();
+  if (method === "GET" || method === "HEAD") {
+    return Promise.resolve(null);
+  }
+
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let transferred = 0;
+    let rejected = false;
+
+    req.on("data", (chunk) => {
+      if (rejected) {
+        return;
+      }
+
+      transferred += chunk.length;
+      if (transferred > maxBytes) {
+        rejected = true;
+        req.destroy();
+        reject(new HttpError(413, "request_too_large", "Request body exceeded the size limit"));
+        return;
+      }
+
+      chunks.push(chunk);
+    });
+
+    req.on("end", () => {
+      if (!rejected) {
+        resolve(Buffer.concat(chunks));
+      }
+    });
+
+    req.on("error", (error) => {
+      if (!rejected) {
+        reject(error);
+      }
+    });
+  });
 }
 
 function collectResponseBody(upstreamRes, maxBytes) {
@@ -538,7 +581,7 @@ function resolveRedirectUrl(location, currentUrl) {
   }
 }
 
-function requestUpstream(target, req, config, redirectCount = 0) {
+function requestUpstream(target, req, config, body, redirectCount = 0) {
   return new Promise(async (resolve, reject) => {
     let publicAddress;
     try {
@@ -558,7 +601,8 @@ function requestUpstream(target, req, config, redirectCount = 0) {
         method: req.method,
         headers: {
           ...sanitizeRequestHeaders(req.headers),
-          host: target.host
+          host: target.host,
+          ...(body && body.length > 0 ? { "content-length": String(body.length) } : {})
         },
         servername: target.hostname,
         lookup: (_hostname, options, callback) => {
@@ -582,7 +626,7 @@ function requestUpstream(target, req, config, redirectCount = 0) {
         ) {
           upstreamRes.resume();
           const redirectUrl = resolveRedirectUrl(location, target);
-          requestUpstream(redirectUrl, req, config, redirectCount + 1).then(resolve, reject);
+          requestUpstream(redirectUrl, req, config, null, redirectCount + 1).then(resolve, reject);
           return;
         }
 
@@ -602,13 +646,18 @@ function requestUpstream(target, req, config, redirectCount = 0) {
 
       reject(new HttpError(502, "upstream_connect_failed", "Upstream request failed"));
     });
-    upstreamReq.end();
+
+    if (body && body.length > 0) {
+      upstreamReq.end(body);
+    } else {
+      upstreamReq.end();
+    }
   });
 }
 
 async function proxyRequest(req, res, config = getConfig(), context = undefined) {
-  if (req.method !== "GET" && req.method !== "HEAD") {
-    throw new HttpError(405, "method_not_allowed", "Only GET and HEAD are supported");
+  if (!ALLOWED_METHODS.has(req.method)) {
+    throw new HttpError(405, "method_not_allowed", "Method not allowed");
   }
 
   const incomingUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
@@ -618,7 +667,8 @@ async function proxyRequest(req, res, config = getConfig(), context = undefined)
     context.targetHost = target.host;
   }
 
-  const upstreamRes = await requestUpstream(target, req, config);
+  const body = await readRequestBody(req, config.maxBytes);
+  const upstreamRes = await requestUpstream(target, req, config, body);
   const contentType = getContentType(upstreamRes.headers);
 
   const headers = sanitizeResponseHeaders(upstreamRes.headers);
@@ -726,7 +776,10 @@ module.exports = {
   isBlockedIp,
   parseTargetUrl,
   proxyRequest,
+  readRequestBody,
   rewriteCss,
   rewriteHtml,
-  resolvePublicAddress
+  resolvePublicAddress,
+  sanitizeRequestHeaders,
+  sanitizeResponseHeaders
 };

@@ -8,8 +8,11 @@ const {
   getConfig,
   isBlockedIp,
   parseTargetUrl,
+  readRequestBody,
   rewriteCss,
-  rewriteHtml
+  rewriteHtml,
+  sanitizeRequestHeaders,
+  sanitizeResponseHeaders
 } = require("../src/proxy");
 
 function createTestServer(overrides = {}) {
@@ -102,12 +105,32 @@ test("rejects unsupported methods", async () => {
 
   try {
     const response = await fetch(`${baseUrl}/proxy?url=${encodeURIComponent("https://example.com")}`, {
-      method: "POST"
+      method: "OPTIONS"
     });
     assert.equal(response.status, 405);
     assert.deepEqual(await response.json(), {
-      error: "Only GET and HEAD are supported",
+      error: "Method not allowed",
       code: "method_not_allowed"
+    });
+  } finally {
+    await close(server);
+  }
+});
+
+test("accepts POST and reaches the SSRF stage", async () => {
+  const server = createTestServer();
+  const baseUrl = await listen(server);
+
+  try {
+    const response = await fetch(`${baseUrl}/proxy?url=${encodeURIComponent("http://127.0.0.1/")}`, {
+      method: "POST",
+      body: "username=alice&password=secret",
+      headers: { "content-type": "application/x-www-form-urlencoded" }
+    });
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), {
+      error: "Target IP address is not allowed",
+      code: "blocked_target"
     });
   } finally {
     await close(server);
@@ -220,4 +243,56 @@ test("rewrites CSS URLs through the proxy", () => {
   assert.match(rewritten, /@import "\/proxy\?url=https%3A%2F%2Fexample\.com%2Fassets%2Ftheme\.css"/);
   assert.match(rewritten, /url\('\/proxy\?url=https%3A%2F%2Fexample\.com%2Fimg%2Fbg\.png'\)/);
   assert.match(rewritten, /url\(data:image\/png;base64,abc\)/);
+});
+
+test("forwards cookie and authorization request headers", () => {
+  const headers = sanitizeRequestHeaders({
+    Host: "evil.example",
+    Cookie: "session=abc",
+    Authorization: "Bearer token",
+    "X-Custom": "keep-me",
+    Connection: "close"
+  });
+
+  assert.equal(headers.Host, undefined);
+  assert.equal(headers.host, undefined);
+  assert.equal(headers.Cookie, "session=abc");
+  assert.equal(headers.Authorization, "Bearer token");
+  assert.equal(headers["X-Custom"], "keep-me");
+  assert.equal(headers.Connection, undefined);
+  assert.equal(headers["accept-encoding"], "identity");
+});
+
+test("forwards set-cookie response headers", () => {
+  const headers = sanitizeResponseHeaders({
+    "Content-Type": "text/html",
+    "Set-Cookie": ["session=abc; HttpOnly", "tracker=xyz"],
+    "Content-Security-Policy": "default-src 'none'",
+    "Transfer-Encoding": "chunked"
+  });
+
+  assert.deepEqual(headers["Set-Cookie"], ["session=abc; HttpOnly", "tracker=xyz"]);
+  assert.equal(headers["Content-Type"], "text/html");
+  assert.equal(headers["Content-Security-Policy"], undefined);
+  assert.equal(headers["Transfer-Encoding"], undefined);
+});
+
+test("buffers request body with a size limit", async () => {
+  const { Readable } = require("node:stream");
+
+  const postReq = Readable.from([Buffer.from("hello=world")]);
+  postReq.method = "POST";
+  const body = await readRequestBody(postReq, 1024);
+  assert.equal(body.toString(), "hello=world");
+
+  const getReq = Readable.from([Buffer.from("ignored")]);
+  getReq.method = "GET";
+  assert.equal(await readRequestBody(getReq, 1024), null);
+
+  const bigReq = Readable.from([Buffer.alloc(2048)]);
+  bigReq.method = "POST";
+  await assert.rejects(
+    () => readRequestBody(bigReq, 1024),
+    (error) => error.code === "request_too_large" && error.statusCode === 413
+  );
 });

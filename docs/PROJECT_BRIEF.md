@@ -36,6 +36,7 @@ http://server/proxy?url=https%3A%2F%2Fexample.com%2Fpath
 - 提供清晰的运行配置，包括超时、最大响应大小、重定向次数、日志和部署
   端口。
 - 可以很容易地通过 Docker Compose 部署到 VPS。
+- 支持需要 cookie 登录态的目标站点，能完成表单登录并保持会话。
 - 让后续人类开发者和 AI 开发者都能快速理解项目边界和演进方向。
 
 
@@ -43,6 +44,7 @@ http://server/proxy?url=https%3A%2F%2Fexample.com%2Fpath
 
 - `GET /proxy?url=...`
 - `HEAD /proxy?url=...`
+- `POST` / `PUT` / `PATCH` / `DELETE` `/proxy?url=...`（含请求体转发）
 - `GET /healthz`
 - 支持 HTTP 和 HTTPS 上游目标。
 - 支持按配置限制次数的重定向跟随。
@@ -53,8 +55,9 @@ http://server/proxy?url=https%3A%2F%2Fexample.com%2Fpath
 - 每个请求都会输出一行结构化 JSON 日志，便于通过 `docker logs` 排查问题。
 - DNS 解析后会拦截私有、内网、本地和 link-local 地址。
 - 上游请求会固定使用已经通过检查的解析地址，降低 DNS rebinding 风险。
-- 请求头会剥离 `Cookie` 和 `Authorization`。
-- 响应头会剥离 `Set-Cookie` 和 Content Security Policy 相关头。
+- 请求头会转发 `Cookie` 和 `Authorization`，以支持登录流程。
+- 响应头会转发 `Set-Cookie` 以保留上游会话；仍剥离 Content Security Policy 相关头。
+- 转发请求体，并对请求体大小施加与响应相同的 `MAX_BYTES` 上限。
 - 对常见 HTML 资源属性做 best-effort 重写。
 - 对 CSS `url(...)` 和 `@import` 做 best-effort 重写。
 - 对由代理页面触发的相对路径请求，可以通过 `Referer` 推断上游目标。
@@ -68,8 +71,9 @@ http://server/proxy?url=https%3A%2F%2Fexample.com%2Fpath
 - Referer 推断只能处理浏览器带有有效 `/proxy?url=...` Referer 的请求；
   直接刷新本地 `/sign_in`、`/api/...` 等路径仍然无法知道真实上游。
 - 不支持 WebSocket。
-- 不支持 POST、PUT、PATCH、DELETE 和表单提交代理。
-- 明确不支持登录流程和 Cookie Session。
+- 重定向时不会重发请求体（按 HTTP `303` 语义丢弃），因此 `307`/`308` 这类需要重发 body 的重定向不被支持。
+- 登录流程依赖 cookie 透传，可用但不完整：JS 动态拼接 URL、严格客户端校验、WebSocket 等仍可能让复杂站点登录失败。
+- 代理会持有并明文中转用户的 session cookie 与凭据，应视为受信边界的一部分，部署时需自行收敛网络暴露面。
 - 为了让代理后的资源正常加载，会剥离 CSP；这有利于浏览，但不等价于
   上游网站原本的安全模型。
 - 流式响应不会被重写；只有 `text/html` 和 `text/css` 会被缓冲并重写。
@@ -85,6 +89,7 @@ http://server/proxy?url=https%3A%2F%2Fexample.com%2Fpath
   解析逻辑，让代理行为不依赖外部网络也能测试。
 - 针对 Referer 回源能力增加更完整的集成测试，覆盖 `/_next/...`、`/api/...`
   和页面内跳转。
+- 为登录流程（POST 表单 + `Cookie`/`Set-Cookie` 透传 + 重定向）增加端到端集成测试，需先落地“绕过 SSRF 的本地上游”测试方案。
 - 继续优化日志字段，必要时补充 user agent、referer、上游 IP 和响应类型。
 - 继续优化错误响应，必要时补充更细的错误上下文，但不要暴露敏感信息。
 - 增加 VPS 部署指南，包括云安全组规则和 Docker Compose 命令。
@@ -133,3 +138,4 @@ http://server/proxy?url=https%3A%2F%2Fexample.com%2Fpath
 - HTML/CSS 重写不会破坏 anchor、`mailto:`、`data:` 等非 HTTP URL。
 - Docker 部署仍能启动，并显示 healthy。
 - 如果用户可见行为发生变化，更新 `README.md` 或本文档。
+- 涉及 `Cookie`/`Authorization`/`Set-Cookie` 透传的改动，必须在文档中明确受信边界的变化。

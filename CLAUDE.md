@@ -20,13 +20,14 @@ Entry point [src/server.js](src/server.js) is a thin bootstrap: it calls `getCon
 
 ### Request flow (`createServer` → `proxyRequest`)
 
-- `createServer` routes exactly two paths: `/healthz` (returns `{ok:true}`) and `/proxy`. Anything else is a 404. Only `GET`/`HEAD` are accepted.
+- `createServer` routes exactly two paths: `/healthz` (returns `{ok:true}`) and `/proxy`. Anything else is a 404. Accepted methods: `GET`/`HEAD`/`POST`/`PUT`/`PATCH`/`DELETE` (others return `405 method_not_allowed`).
 - Non-`/proxy` paths can still be proxied when the request has a `Referer` pointing to `/proxy?url=...`; `inferTargetUrlFromReferer` resolves the local path against the proxied upstream URL. This is for browser-triggered relative assets/API calls.
 - `proxyRequest(req, res, config)` is the core pipeline:
   1. `parseTargetUrl` — validates the `?url=` param (must be `http`/`https`, no embedded credentials, must have a hostname). Throws `HttpError` with a status code on failure.
-  2. `requestUpstream` — opens the upstream connection, following redirects recursively up to `config.maxRedirects`.
-  3. `sanitizeResponseHeaders` strips hop-by-hop headers plus `content-security-policy*` and `set-cookie*`.
-  4. Branch: **rewrite path** or **stream path** (see below).
+  2. `readRequestBody` — for non-`GET`/`HEAD` methods, buffers the request body (enforcing `MAX_BYTES`, throwing `413 request_too_large` on overflow).
+  3. `requestUpstream` — opens the upstream connection, forwards the buffered body on the first request only (redirects drop the body, like HTTP `303`), following redirects recursively up to `config.maxRedirects`.
+  4. `sanitizeResponseHeaders` strips hop-by-hop headers plus `content-security-policy*`. `Set-Cookie` is intentionally forwarded to support login.
+  5. Branch: **rewrite path** or **stream path** (see below).
 - `HttpError` is the canonical error type — it carries a `statusCode` and stable `code` that `sendError` turns into a JSON response. Non-`HttpError` exceptions become `500` with `internal_error`.
 
 ### Logging and request ids
@@ -37,14 +38,14 @@ Every request gets an `x-request-id` header and exactly one structured JSON log 
 
 The proxy either **buffers and rewrites** or **streams verbatim**, decided by `shouldRewriteBody`:
 
-- **Rewrite path** (`GET` + `identity` encoding + `text/html` or `text/css`): the whole body is collected via `collectResponseBody` (enforcing `MAX_BYTES`), run through `rewriteHtml`/`rewriteCss` to reroute links through `/proxy?url=…`, then sent with a recomputed `content-length`. Because rewriting changes byte length, the original `content-length` is always deleted and replaced here.
+- **Rewrite path** (`GET` or `POST` + `identity` encoding + `text/html` or `text/css`): the whole body is collected via `collectResponseBody` (enforcing `MAX_BYTES`), run through `rewriteHtml`/`rewriteCss` to reroute links through `/proxy?url=…`, then sent with a recomputed `content-length`. Because rewriting changes byte length, the original `content-length` is always deleted and replaced here.
 - **Stream path** (everything else, including all `HEAD` and any non-rewritable content type): `pipeline(upstreamRes, res)` streams chunks straight to the client. A `transferred` counter destroys both streams if the response exceeds `MAX_BYTES` mid-flight.
 
 ### SSRF protection (security-critical — do not regress)
 
 This is the most important invariant in the codebase. `resolvePublicAddress` resolves the target hostname via `dns.lookup` and filters every returned address through `isBlockedIp`, which blocks loopback, private, link-local, carrier-grade NAT (`100.64/10`), multicast, and IPv6 local ranges. Critically, the verified address is then **pinned** by passing a custom `lookup` callback into `http(s).request` — the connection goes to the address that passed the check, not whatever DNS returns moments later. This defends against DNS rebinding / TOCTOU. When touching this code, preserve both the pre-flight filter *and* the pinned `lookup`; either alone is insufficient.
 
-Additional hardening, all intentional: request headers drop hop-by-hop + `cookie` + `authorization` + `host` (then sets `host` to the target); `accept-encoding` is forced to `identity` so the rewrite path can parse the body; `MAX_BYTES` caps both buffered and streamed responses.
+Additional hardening, all intentional: request headers drop hop-by-hop + `host` (then sets `host` to the target); `cookie` and `authorization` are intentionally **forwarded** to support login flows (a user-authorized relaxation — see README "Login Support"; do not re-add the stripping without explicit ask); `accept-encoding` is forced to `identity` so the rewrite path can parse the body; `MAX_BYTES` caps buffered/streamed responses and request bodies.
 
 ### Configuration
 
