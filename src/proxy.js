@@ -9,6 +9,7 @@ const { pipeline } = require("node:stream");
 const DEFAULT_MAX_BYTES = 1024 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30000;
 const DEFAULT_MAX_REDIRECTS = 5;
+const DEFAULT_PORT = 6000;
 
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
@@ -48,7 +49,7 @@ function parsePositiveInteger(value, fallback) {
 
 function getConfig(env = process.env) {
   return {
-    port: parsePositiveInteger(env.PORT, 3000),
+    port: parsePositiveInteger(env.PORT, DEFAULT_PORT),
     maxBytes: parsePositiveInteger(env.MAX_BYTES, DEFAULT_MAX_BYTES),
     timeoutMs: parsePositiveInteger(env.REQUEST_TIMEOUT_MS, DEFAULT_TIMEOUT_MS),
     maxRedirects: parsePositiveInteger(env.MAX_REDIRECTS, DEFAULT_MAX_REDIRECTS)

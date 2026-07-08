@@ -1,0 +1,24 @@
+services:
+  proxy:
+    build:
+      context: .
+    image: url-proxy:latest
+    container_name: url-proxy
+    restart: unless-stopped
+    environment:
+      PORT: "6000"
+      MAX_BYTES: "1073741824"
+      REQUEST_TIMEOUT_MS: "30000"
+      MAX_REDIRECTS: "5"
+    ports:
+      - "127.0.0.1:6000:6000"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "require('node:http').get('http://127.0.0.1:6000/healthz',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

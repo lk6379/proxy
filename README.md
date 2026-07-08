@@ -12,13 +12,37 @@ npm start
 Proxy a URL:
 
 ```text
-http://127.0.0.1:3000/proxy?url=https%3A%2F%2Fexample.com%2Ffile.zip
+http://127.0.0.1:6000/proxy?url=https%3A%2F%2Fexample.com%2Ffile.zip
 ```
 
 Health check:
 
 ```text
-http://127.0.0.1:3000/healthz
+http://127.0.0.1:6000/healthz
+```
+
+## Docker
+
+Build and run with Docker Compose:
+
+```bash
+docker compose up -d --build
+```
+
+The Compose file maps the service to `127.0.0.1:6000`, so it is only exposed
+to the host machine. Put Nginx in front of it for public access.
+
+Check status:
+
+```bash
+docker compose ps
+curl http://127.0.0.1:6000/healthz
+```
+
+Stop:
+
+```bash
+docker compose down
 ```
 
 ## Configuration
@@ -27,7 +51,7 @@ Environment variables:
 
 | Name | Default | Description |
 | --- | ---: | --- |
-| `PORT` | `3000` | Listen port |
+| `PORT` | `6000` | Listen port |
 | `MAX_BYTES` | `1073741824` | Maximum upstream response size |
 | `REQUEST_TIMEOUT_MS` | `30000` | Upstream timeout |
 | `MAX_REDIRECTS` | `5` | Maximum followed redirects |
@@ -50,7 +74,7 @@ server {
     server_name _;
 
     location /proxy {
-        proxy_pass http://127.0.0.1:3000;
+        proxy_pass http://127.0.0.1:6000;
         proxy_http_version 1.1;
 
         proxy_set_header Host $host;
@@ -64,7 +88,7 @@ server {
     }
 
     location /healthz {
-        proxy_pass http://127.0.0.1:3000;
+        proxy_pass http://127.0.0.1:6000;
     }
 }
 ```
