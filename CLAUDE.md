@@ -1,0 +1,50 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Commands
+
+```bash
+npm start              # run the server (node src/server.js), listens on 127.0.0.1:$PORT
+npm test               # run the test suite (node --test, picks up test/**/*.test.js)
+node --test test/proxy.test.js                        # run a single test file
+node --test --test-name-pattern="rewrites HTML"       # run tests matching a name
+docker compose up -d --build                          # build and run the container
+```
+
+No build step, no dependencies, no lint config. The project is pure Node.js stdlib (CommonJS). Requires Node `>=18` (uses global `fetch` and `node:test`); the Docker image is `node:22-alpine`.
+
+## Architecture
+
+Entry point [src/server.js](src/server.js) is a thin bootstrap: it calls `getConfig()` + `createServer()` from [src/proxy.js](src/proxy.js) and wires `SIGINT`/`SIGTERM` to `server.close()`. **All logic lives in `src/proxy.js`** — keep it that way; the test suite imports only from there.
+
+### Request flow (`createServer` → `proxyRequest`)
+
+- `createServer` routes exactly two paths: `/healthz` (returns `{ok:true}`) and `/proxy`. Anything else is a 404. Only `GET`/`HEAD` are accepted.
+- `proxyRequest(req, res, config)` is the core pipeline:
+  1. `parseTargetUrl` — validates the `?url=` param (must be `http`/`https`, no embedded credentials, must have a hostname). Throws `HttpError` with a status code on failure.
+  2. `requestUpstream` — opens the upstream connection, following redirects recursively up to `config.maxRedirects`.
+  3. `sanitizeResponseHeaders` strips hop-by-hop headers plus `content-security-policy*` and `set-cookie*`.
+  4. Branch: **rewrite path** or **stream path** (see below).
+- `HttpError` is the canonical error type — it carries a `statusCode` that `sendError` turns into a JSON response. Non-`HttpError` exceptions become `500`.
+
+### Two response paths
+
+The proxy either **buffers and rewrites** or **streams verbatim**, decided by `shouldRewriteBody`:
+
+- **Rewrite path** (`GET` + `identity` encoding + `text/html` or `text/css`): the whole body is collected via `collectResponseBody` (enforcing `MAX_BYTES`), run through `rewriteHtml`/`rewriteCss` to reroute links through `/proxy?url=…`, then sent with a recomputed `content-length`. Because rewriting changes byte length, the original `content-length` is always deleted and replaced here.
+- **Stream path** (everything else, including all `HEAD` and any non-rewritable content type): `pipeline(upstreamRes, res)` streams chunks straight to the client. A `transferred` counter destroys both streams if the response exceeds `MAX_BYTES` mid-flight.
+
+### SSRF protection (security-critical — do not regress)
+
+This is the most important invariant in the codebase. `resolvePublicAddress` resolves the target hostname via `dns.lookup` and filters every returned address through `isBlockedIp`, which blocks loopback, private, link-local, carrier-grade NAT (`100.64/10`), multicast, and IPv6 local ranges. Critically, the verified address is then **pinned** by passing a custom `lookup` callback into `http(s).request` — the connection goes to the address that passed the check, not whatever DNS returns moments later. This defends against DNS rebinding / TOCTOU. When touching this code, preserve both the pre-flight filter *and* the pinned `lookup`; either alone is insufficient.
+
+Additional hardening, all intentional: request headers drop hop-by-hop + `cookie` + `authorization` + `host` (then sets `host` to the target); `accept-encoding` is forced to `identity` so the rewrite path can parse the body; `MAX_BYTES` caps both buffered and streamed responses.
+
+### Configuration
+
+All config comes from env vars via `getConfig`, parsed with `parsePositiveInteger` (invalid/empty values silently fall back to defaults, never throw): `PORT` (6000), `MAX_BYTES` (1 GiB), `REQUEST_TIMEOUT_MS` (30000), `MAX_REDIRECTS` (5). `getConfig` and `createServer` both accept an optional arg, which is how the tests inject config and how `server.js` shares one config instance.
+
+### Deployment
+
+`compose.yaml` maps host port `80` → container `6000` (the README's "configuration" prose is out of date with this mapping — trust the compose file). The `Dockerfile` runs as the non-root `node` user and copies only `package.json` + `src/` (`test/` is excluded via `.dockerignore`).
