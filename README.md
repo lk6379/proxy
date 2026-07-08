@@ -30,13 +30,15 @@ docker compose up -d --build
 ```
 
 The Compose file maps the service to `127.0.0.1:6000`, so it is only exposed
-to the host machine. Put Nginx in front of it for public access.
+The Compose file maps host port `80` to container port `6000`, so the service
+is available on the host's HTTP port. Use your cloud security group or firewall
+to restrict access.
 
 Check status:
 
 ```bash
 docker compose ps
-curl http://127.0.0.1:6000/healthz
+curl http://127.0.0.1/healthz
 ```
 
 Stop:
@@ -67,6 +69,10 @@ Environment variables:
 - Blocks loopback, private, link-local, carrier-grade NAT, multicast, and IPv6 local ranges.
 
 ## Example Nginx Reverse Proxy
+
+If you want to put Nginx in front of the app instead of exposing the container
+directly on port `80`, change `compose.yaml` ports to `127.0.0.1:6000:6000`,
+then use this Nginx config:
 
 ```nginx
 server {
