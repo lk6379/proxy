@@ -1,6 +1,7 @@
 "use strict";
 
 const dns = require("node:dns").promises;
+const { randomUUID } = require("node:crypto");
 const http = require("node:http");
 const https = require("node:https");
 const net = require("node:net");
@@ -10,6 +11,8 @@ const DEFAULT_MAX_BYTES = 1024 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30000;
 const DEFAULT_MAX_REDIRECTS = 5;
 const DEFAULT_PORT = 6000;
+const DEFAULT_DNS_LOOKUP_ATTEMPTS = 3;
+const DEFAULT_DNS_RETRY_DELAY_MS = 100;
 
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
@@ -35,9 +38,15 @@ const REWRITABLE_CONTENT_TYPES = new Set([
 ]);
 
 class HttpError extends Error {
-  constructor(statusCode, message) {
+  constructor(statusCode, code, message) {
+    if (message === undefined) {
+      message = code;
+      code = "internal_error";
+    }
+
     super(message);
     this.statusCode = statusCode;
+    this.code = code;
   }
 }
 
@@ -59,35 +68,72 @@ function getConfig(env = process.env) {
     port: parsePositiveInteger(env.PORT, DEFAULT_PORT),
     maxBytes: parsePositiveInteger(env.MAX_BYTES, DEFAULT_MAX_BYTES),
     timeoutMs: parsePositiveInteger(env.REQUEST_TIMEOUT_MS, DEFAULT_TIMEOUT_MS),
-    maxRedirects: parsePositiveInteger(env.MAX_REDIRECTS, DEFAULT_MAX_REDIRECTS)
+    maxRedirects: parsePositiveInteger(env.MAX_REDIRECTS, DEFAULT_MAX_REDIRECTS),
+    dnsLookupAttempts: parsePositiveInteger(env.DNS_LOOKUP_ATTEMPTS, DEFAULT_DNS_LOOKUP_ATTEMPTS),
+    dnsRetryDelayMs: parsePositiveInteger(env.DNS_RETRY_DELAY_MS, DEFAULT_DNS_RETRY_DELAY_MS)
   };
 }
 
 function parseTargetUrl(rawUrl) {
   if (!rawUrl) {
-    throw new HttpError(400, "Missing url query parameter");
+    throw new HttpError(400, "missing_url", "Missing url query parameter");
   }
 
   let target;
   try {
     target = new URL(rawUrl);
   } catch {
-    throw new HttpError(400, "Invalid target URL");
+    throw new HttpError(400, "invalid_url", "Invalid target URL");
   }
 
   if (target.username || target.password) {
-    throw new HttpError(400, "Credentials in target URLs are not allowed");
+    throw new HttpError(400, "credentials_not_allowed", "Credentials in target URLs are not allowed");
   }
 
   if (target.protocol !== "http:" && target.protocol !== "https:") {
-    throw new HttpError(400, "Only http and https URLs are allowed");
+    throw new HttpError(400, "unsupported_protocol", "Only http and https URLs are allowed");
   }
 
   if (!target.hostname) {
-    throw new HttpError(400, "Target URL must include a hostname");
+    throw new HttpError(400, "invalid_url", "Target URL must include a hostname");
   }
 
   return target;
+}
+
+function inferTargetUrlFromReferer(req, incomingUrl) {
+  const referer = req.headers.referer;
+  if (!referer || Array.isArray(referer)) {
+    return "";
+  }
+
+  let refererUrl;
+  try {
+    refererUrl = new URL(referer);
+  } catch {
+    return "";
+  }
+
+  if (refererUrl.pathname !== "/proxy") {
+    return "";
+  }
+
+  let refererTarget;
+  try {
+    refererTarget = parseTargetUrl(refererUrl.searchParams.get("url"));
+  } catch {
+    return "";
+  }
+
+  return new URL(`${incomingUrl.pathname}${incomingUrl.search}`, refererTarget).href;
+}
+
+function getTargetUrlForRequest(req, incomingUrl) {
+  if (incomingUrl.pathname === "/proxy") {
+    return incomingUrl.searchParams.get("url") || "";
+  }
+
+  return inferTargetUrlFromReferer(req, incomingUrl);
 }
 
 function isBlockedIpv4(address) {
@@ -145,10 +191,34 @@ function isBlockedIp(address) {
   return true;
 }
 
-async function resolvePublicAddress(hostname) {
+function wait(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function lookupHostname(hostname, config) {
+  let lastError;
+
+  for (let attempt = 1; attempt <= config.dnsLookupAttempts; attempt += 1) {
+    try {
+      return await dns.lookup(hostname, { all: true, verbatim: false });
+    } catch (error) {
+      lastError = error;
+
+      if (attempt < config.dnsLookupAttempts) {
+        await wait(config.dnsRetryDelayMs * attempt);
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+async function resolvePublicAddress(hostname, config = getConfig()) {
   if (net.isIP(hostname)) {
     if (isBlockedIp(hostname)) {
-      throw new HttpError(403, "Target IP address is not allowed");
+      throw new HttpError(403, "blocked_target", "Target IP address is not allowed");
     }
 
     return {
@@ -159,14 +229,14 @@ async function resolvePublicAddress(hostname) {
 
   let records;
   try {
-    records = await dns.lookup(hostname, { all: true, verbatim: false });
+    records = await lookupHostname(hostname, config);
   } catch {
-    throw new HttpError(502, "Target hostname could not be resolved");
+    throw new HttpError(502, "dns_failed", "Target hostname could not be resolved");
   }
 
   const allowed = records.find((record) => !isBlockedIp(record.address));
   if (!allowed) {
-    throw new HttpError(403, "Target hostname only resolves to blocked addresses");
+    throw new HttpError(403, "blocked_target", "Target hostname only resolves to blocked addresses");
   }
 
   return allowed;
@@ -348,7 +418,9 @@ function collectResponseBody(upstreamRes, maxBytes) {
     upstreamRes.on("data", (chunk) => {
       transferred += chunk.length;
       if (transferred > maxBytes) {
-        upstreamRes.destroy(new HttpError(413, "Upstream response exceeded the size limit"));
+        upstreamRes.destroy(
+          new HttpError(413, "response_too_large", "Upstream response exceeded the size limit")
+        );
         return;
       }
 
@@ -363,11 +435,106 @@ function collectResponseBody(upstreamRes, maxBytes) {
   });
 }
 
+function getRemoteAddress(req) {
+  const forwardedFor = req.headers["x-forwarded-for"];
+  if (typeof forwardedFor === "string" && forwardedFor.trim()) {
+    return forwardedFor.split(",")[0].trim();
+  }
+
+  return req.socket.remoteAddress || "";
+}
+
+function createRequestContext(req) {
+  const incomingUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+  const rawTargetUrl = getTargetUrlForRequest(req, incomingUrl);
+  let targetHost = "";
+
+  try {
+    targetHost = rawTargetUrl ? new URL(rawTargetUrl).host : "";
+  } catch {
+    targetHost = "";
+  }
+
+  return {
+    requestId: randomUUID(),
+    startTime: process.hrtime.bigint(),
+    method: req.method,
+    path: incomingUrl.pathname,
+    targetUrl: rawTargetUrl,
+    targetHost,
+    remoteAddress: getRemoteAddress(req),
+    errorCode: "",
+    logged: false
+  };
+}
+
+function trackResponseBytes(res) {
+  let bytesSent = 0;
+  const originalWrite = res.write.bind(res);
+  const originalEnd = res.end.bind(res);
+
+  res.write = (chunk, encoding, callback) => {
+    if (chunk) {
+      bytesSent += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(String(chunk), encoding);
+    }
+
+    return originalWrite(chunk, encoding, callback);
+  };
+
+  res.end = (chunk, encoding, callback) => {
+    if (chunk) {
+      bytesSent += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(String(chunk), encoding);
+    }
+
+    return originalEnd(chunk, encoding, callback);
+  };
+
+  return () => bytesSent;
+}
+
+function getLogger(config) {
+  if (config.logger === false) {
+    return () => {};
+  }
+
+  if (typeof config.logger === "function") {
+    return config.logger;
+  }
+
+  return (entry) => {
+    console.log(JSON.stringify(entry));
+  };
+}
+
+function writeRequestLog(req, res, context, config, getBytesSent, event) {
+  if (context.logged) {
+    return;
+  }
+
+  context.logged = true;
+  const durationMs = Number(process.hrtime.bigint() - context.startTime) / 1e6;
+  const entry = {
+    requestId: context.requestId,
+    event,
+    method: context.method,
+    path: context.path,
+    targetUrl: context.targetUrl,
+    targetHost: context.targetHost,
+    statusCode: res.statusCode,
+    durationMs: Math.round(durationMs * 100) / 100,
+    bytesSent: getBytesSent(),
+    errorCode: context.errorCode,
+    remoteAddress: context.remoteAddress
+  };
+
+  getLogger(config)(entry);
+}
+
 function resolveRedirectUrl(location, currentUrl) {
   try {
     return new URL(location, currentUrl);
   } catch {
-    throw new HttpError(502, "Upstream returned an invalid redirect location");
+    throw new HttpError(502, "upstream_invalid_redirect", "Upstream returned an invalid redirect location");
   }
 }
 
@@ -375,7 +542,7 @@ function requestUpstream(target, req, config, redirectCount = 0) {
   return new Promise(async (resolve, reject) => {
     let publicAddress;
     try {
-      publicAddress = await resolvePublicAddress(target.hostname);
+      publicAddress = await resolvePublicAddress(target.hostname, config);
     } catch (error) {
       reject(error);
       return;
@@ -424,7 +591,7 @@ function requestUpstream(target, req, config, redirectCount = 0) {
     );
 
     upstreamReq.on("timeout", () => {
-      upstreamReq.destroy(new HttpError(504, "Upstream request timed out"));
+      upstreamReq.destroy(new HttpError(504, "upstream_timeout", "Upstream request timed out"));
     });
 
     upstreamReq.on("error", (error) => {
@@ -433,19 +600,24 @@ function requestUpstream(target, req, config, redirectCount = 0) {
         return;
       }
 
-      reject(new HttpError(502, "Upstream request failed"));
+      reject(new HttpError(502, "upstream_connect_failed", "Upstream request failed"));
     });
     upstreamReq.end();
   });
 }
 
-async function proxyRequest(req, res, config = getConfig()) {
+async function proxyRequest(req, res, config = getConfig(), context = undefined) {
   if (req.method !== "GET" && req.method !== "HEAD") {
-    throw new HttpError(405, "Only GET and HEAD are supported");
+    throw new HttpError(405, "method_not_allowed", "Only GET and HEAD are supported");
   }
 
   const incomingUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-  const target = parseTargetUrl(incomingUrl.searchParams.get("url"));
+  const target = parseTargetUrl(getTargetUrlForRequest(req, incomingUrl));
+  if (context) {
+    context.targetUrl = target.href;
+    context.targetHost = target.host;
+  }
+
   const upstreamRes = await requestUpstream(target, req, config);
   const contentType = getContentType(upstreamRes.headers);
 
@@ -455,7 +627,7 @@ async function proxyRequest(req, res, config = getConfig()) {
   const contentLength = Number(upstreamRes.headers["content-length"]);
   if (Number.isFinite(contentLength) && contentLength > config.maxBytes) {
     upstreamRes.resume();
-    throw new HttpError(413, "Upstream response is too large");
+    throw new HttpError(413, "response_too_large", "Upstream response is too large");
   }
 
   if (req.method === "HEAD") {
@@ -483,7 +655,7 @@ async function proxyRequest(req, res, config = getConfig()) {
   upstreamRes.on("data", (chunk) => {
     transferred += chunk.length;
     if (transferred > config.maxBytes) {
-      upstreamRes.destroy(new HttpError(413, "Upstream response exceeded the size limit"));
+      upstreamRes.destroy(new HttpError(413, "response_too_large", "Upstream response exceeded the size limit"));
       res.destroy();
     }
   });
@@ -503,6 +675,7 @@ async function proxyRequest(req, res, config = getConfig()) {
 function sendError(res, error) {
   const statusCode = error instanceof HttpError ? error.statusCode : 500;
   const message = error instanceof HttpError ? error.message : "Internal server error";
+  const code = error instanceof HttpError ? error.code : "internal_error";
 
   if (res.headersSent) {
     res.destroy();
@@ -513,11 +686,17 @@ function sendError(res, error) {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store"
   });
-  res.end(JSON.stringify({ error: message }));
+  res.end(JSON.stringify({ error: message, code }));
 }
 
 function createServer(config = getConfig()) {
   return http.createServer((req, res) => {
+    const context = createRequestContext(req);
+    const getBytesSent = trackResponseBytes(res);
+    res.setHeader("x-request-id", context.requestId);
+    res.on("finish", () => writeRequestLog(req, res, context, config, getBytesSent, "finish"));
+    res.on("close", () => writeRequestLog(req, res, context, config, getBytesSent, "close"));
+
     const incomingUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
 
     if (incomingUrl.pathname === "/healthz") {
@@ -526,12 +705,15 @@ function createServer(config = getConfig()) {
       return;
     }
 
-    if (incomingUrl.pathname !== "/proxy") {
-      sendError(res, new HttpError(404, "Not found"));
+    if (incomingUrl.pathname !== "/proxy" && !inferTargetUrlFromReferer(req, incomingUrl)) {
+      const error = new HttpError(404, "not_found", "Not found");
+      context.errorCode = error.code;
+      sendError(res, error);
       return;
     }
 
-    proxyRequest(req, res, config).catch((error) => {
+    proxyRequest(req, res, config, context).catch((error) => {
+      context.errorCode = error instanceof HttpError ? error.code : "internal_error";
       sendError(res, error);
     });
   });

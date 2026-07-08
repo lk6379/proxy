@@ -5,11 +5,20 @@ const { test } = require("node:test");
 
 const {
   createServer,
+  getConfig,
   isBlockedIp,
   parseTargetUrl,
   rewriteCss,
   rewriteHtml
 } = require("../src/proxy");
+
+function createTestServer(overrides = {}) {
+  return createServer({
+    ...getConfig(),
+    logger: false,
+    ...overrides
+  });
+}
 
 function listen(server) {
   return new Promise((resolve) => {
@@ -48,8 +57,18 @@ test("parses only http and https target URLs", () => {
   assert.throws(() => parseTargetUrl("https://user:pass@example.com/file"), /Credentials/);
 });
 
+test("parses DNS retry configuration", () => {
+  const config = getConfig({
+    DNS_LOOKUP_ATTEMPTS: "4",
+    DNS_RETRY_DELAY_MS: "250"
+  });
+
+  assert.equal(config.dnsLookupAttempts, 4);
+  assert.equal(config.dnsRetryDelayMs, 250);
+});
+
 test("serves health check", async () => {
-  const server = createServer();
+  const server = createTestServer();
   const baseUrl = await listen(server);
 
   try {
@@ -62,20 +81,23 @@ test("serves health check", async () => {
 });
 
 test("rejects missing target URL", async () => {
-  const server = createServer();
+  const server = createTestServer();
   const baseUrl = await listen(server);
 
   try {
     const response = await fetch(`${baseUrl}/proxy`);
     assert.equal(response.status, 400);
-    assert.deepEqual(await response.json(), { error: "Missing url query parameter" });
+    assert.deepEqual(await response.json(), {
+      error: "Missing url query parameter",
+      code: "missing_url"
+    });
   } finally {
     await close(server);
   }
 });
 
 test("rejects unsupported methods", async () => {
-  const server = createServer();
+  const server = createTestServer();
   const baseUrl = await listen(server);
 
   try {
@@ -83,18 +105,82 @@ test("rejects unsupported methods", async () => {
       method: "POST"
     });
     assert.equal(response.status, 405);
+    assert.deepEqual(await response.json(), {
+      error: "Only GET and HEAD are supported",
+      code: "method_not_allowed"
+    });
   } finally {
     await close(server);
   }
 });
 
 test("rejects loopback target URLs", async () => {
-  const server = createServer();
+  const server = createTestServer();
   const baseUrl = await listen(server);
 
   try {
     const response = await fetch(`${baseUrl}/proxy?url=${encodeURIComponent("http://127.0.0.1/")}`);
     assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), {
+      error: "Target IP address is not allowed",
+      code: "blocked_target"
+    });
+  } finally {
+    await close(server);
+  }
+});
+
+test("emits structured request logs", async () => {
+  const logs = [];
+  const server = createTestServer({
+    logger: (entry) => logs.push(entry)
+  });
+  const baseUrl = await listen(server);
+
+  try {
+    const response = await fetch(`${baseUrl}/proxy`);
+    assert.equal(response.status, 400);
+    await response.text();
+
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].event, "finish");
+    assert.equal(logs[0].method, "GET");
+    assert.equal(logs[0].path, "/proxy");
+    assert.equal(logs[0].statusCode, 400);
+    assert.equal(logs[0].errorCode, "missing_url");
+    assert.equal(logs[0].targetUrl, "");
+    assert.equal(typeof logs[0].requestId, "string");
+    assert.equal(typeof logs[0].durationMs, "number");
+    assert.equal(typeof logs[0].bytesSent, "number");
+  } finally {
+    await close(server);
+  }
+});
+
+test("infers relative target URLs from proxy referer", async () => {
+  const logs = [];
+  const server = createTestServer({
+    logger: (entry) => logs.push(entry)
+  });
+  const baseUrl = await listen(server);
+
+  try {
+    const response = await fetch(`${baseUrl}/api/v0/client/settings?x=1`, {
+      headers: {
+        referer: `${baseUrl}/proxy?url=${encodeURIComponent("http://127.0.0.1/sign_in")}`
+      }
+    });
+
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), {
+      error: "Target IP address is not allowed",
+      code: "blocked_target"
+    });
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].path, "/api/v0/client/settings");
+    assert.equal(logs[0].targetUrl, "http://127.0.0.1/api/v0/client/settings?x=1");
+    assert.equal(logs[0].targetHost, "127.0.0.1");
+    assert.equal(logs[0].errorCode, "blocked_target");
   } finally {
     await close(server);
   }

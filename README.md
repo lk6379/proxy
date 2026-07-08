@@ -56,15 +56,22 @@ Environment variables:
 | `MAX_BYTES` | `1073741824` | Maximum upstream response size |
 | `REQUEST_TIMEOUT_MS` | `30000` | Upstream timeout |
 | `MAX_REDIRECTS` | `5` | Maximum followed redirects |
+| `DNS_LOOKUP_ATTEMPTS` | `3` | DNS lookup attempts before returning `dns_failed` |
+| `DNS_RETRY_DELAY_MS` | `100` | Base delay between DNS lookup retries |
 
 ## Behavior
 
 - Supports `GET` and `HEAD`.
 - Supports only `http://` and `https://` targets.
+- Returns JSON errors with stable `code` values.
+- Adds an `x-request-id` response header to every request.
+- Emits one structured JSON log line per request.
 - Streams upstream responses instead of buffering whole files.
 - Rewrites common HTML resource links through `/proxy?url=...`.
 - Rewrites CSS `url(...)` and `@import` links through `/proxy?url=...`.
+- Infers same-origin relative requests from a `/proxy?url=...` `Referer` header.
 - Follows redirects up to `MAX_REDIRECTS`.
+- Retries transient DNS lookup failures before returning `dns_failed`.
 - Strips request `Cookie` and `Authorization` headers.
 - Strips response `Set-Cookie` headers.
 - Blocks loopback, private, link-local, carrier-grade NAT, multicast, and IPv6 local ranges.
@@ -79,6 +86,58 @@ It does not fully emulate a browser-side reverse proxy. Complex sites can still
 break when they build URLs in JavaScript, use strict client-side security
 checks, depend on cookies/login state, use WebSockets, or fetch APIs from
 runtime-generated URLs.
+
+For requests such as `/api/...` or `/_next/...` that are triggered by a proxied
+page, the proxy can infer the upstream origin from the request's `Referer`
+header when that referer is a `/proxy?url=...` page. This improves dynamic pages
+but does not make login flows or cookie-backed sessions fully supported.
+
+## Error Responses
+
+Error responses use JSON:
+
+```json
+{
+  "error": "Missing url query parameter",
+  "code": "missing_url"
+}
+```
+
+Common error codes:
+
+| Code | Meaning |
+| --- | --- |
+| `missing_url` | The `url` query parameter is missing |
+| `invalid_url` | The target URL cannot be parsed |
+| `credentials_not_allowed` | The target URL contains username/password credentials |
+| `unsupported_protocol` | The target URL is not `http` or `https` |
+| `blocked_target` | The target resolves to a private, local, or otherwise blocked IP range |
+| `dns_failed` | The target hostname could not be resolved |
+| `upstream_connect_failed` | The proxy could not connect to the upstream target |
+| `upstream_timeout` | The upstream request timed out |
+| `response_too_large` | The upstream response exceeded `MAX_BYTES` |
+| `method_not_allowed` | The HTTP method is not supported |
+| `not_found` | The local proxy path does not exist |
+
+## Logs
+
+Each request writes one JSON line to stdout, suitable for `docker logs`:
+
+```json
+{
+  "requestId": "4a8f3e90-5d9b-4f88-9f3d-7af7fc22e2b6",
+  "event": "finish",
+  "method": "GET",
+  "path": "/proxy",
+  "targetUrl": "https://example.com/",
+  "targetHost": "example.com",
+  "statusCode": 200,
+  "durationMs": 123.45,
+  "bytesSent": 1024,
+  "errorCode": "",
+  "remoteAddress": "203.0.113.10"
+}
+```
 
 ## Example Nginx Reverse Proxy
 

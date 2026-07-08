@@ -48,12 +48,16 @@ http://server/proxy?url=https%3A%2F%2Fexample.com%2Fpath
 - 支持按配置限制次数的重定向跟随。
 - 支持最大响应大小限制，且流式响应也会被限制。
 - 支持请求超时配置。
+- 支持 DNS 查询重试，降低 Docker 内部 DNS 偶发失败的影响。
+- 错误响应包含稳定的 `code` 字段，便于排查和自动化处理。
+- 每个请求都会输出一行结构化 JSON 日志，便于通过 `docker logs` 排查问题。
 - DNS 解析后会拦截私有、内网、本地和 link-local 地址。
 - 上游请求会固定使用已经通过检查的解析地址，降低 DNS rebinding 风险。
 - 请求头会剥离 `Cookie` 和 `Authorization`。
 - 响应头会剥离 `Set-Cookie` 和 Content Security Policy 相关头。
 - 对常见 HTML 资源属性做 best-effort 重写。
 - 对 CSS `url(...)` 和 `@import` 做 best-effort 重写。
+- 对由代理页面触发的相对路径请求，可以通过 `Referer` 推断上游目标。
 - 提供 Dockerfile 和 Compose 部署，默认映射宿主机 `80` 端口。
 - 使用 Node.js 内置测试框架编写单元测试。
 
@@ -61,6 +65,8 @@ http://server/proxy?url=https%3A%2F%2Fexample.com%2Fpath
 
 - HTML 重写当前基于正则，是 best-effort，不是完整 HTML parser。
 - JavaScript 运行时动态拼接出来的 URL 目前不会被重写。
+- Referer 推断只能处理浏览器带有有效 `/proxy?url=...` Referer 的请求；
+  直接刷新本地 `/sign_in`、`/api/...` 等路径仍然无法知道真实上游。
 - 不支持 WebSocket。
 - 不支持 POST、PUT、PATCH、DELETE 和表单提交代理。
 - 明确不支持登录流程和 Cookie Session。
@@ -77,9 +83,10 @@ http://server/proxy?url=https%3A%2F%2Fexample.com%2Fpath
   客户端的 `Location` 响应头。
 - 增加集成测试。可以使用“本地 public-address 测试上游”，或重构 DNS
   解析逻辑，让代理行为不依赖外部网络也能测试。
-- 增加结构化请求日志，记录目标 host、状态码、耗时、字节数和错误分类。
-- 优化错误响应，区分上游 DNS 失败、连接失败、超时、超过大小限制和目标
-  被拦截等情况。
+- 针对 Referer 回源能力增加更完整的集成测试，覆盖 `/_next/...`、`/api/...`
+  和页面内跳转。
+- 继续优化日志字段，必要时补充 user agent、referer、上游 IP 和响应类型。
+- 继续优化错误响应，必要时补充更细的错误上下文，但不要暴露敏感信息。
 - 增加 VPS 部署指南，包括云安全组规则和 Docker Compose 命令。
 
 ### 中优先级
