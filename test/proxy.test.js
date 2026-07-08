@@ -6,7 +6,9 @@ const { test } = require("node:test");
 const {
   createServer,
   isBlockedIp,
-  parseTargetUrl
+  parseTargetUrl,
+  rewriteCss,
+  rewriteHtml
 } = require("../src/proxy");
 
 function listen(server) {
@@ -96,4 +98,40 @@ test("rejects loopback target URLs", async () => {
   } finally {
     await close(server);
   }
+});
+
+test("rewrites HTML resource attributes through the proxy", () => {
+  const html = [
+    '<link href="/assets/app.css">',
+    '<script src="https://cdn.example.com/app.js"></script>',
+    '<form action="../submit"></form>',
+    '<img srcset="/small.png 1x, /large.png 2x">',
+    '<div style="background:url(../bg.png)"></div>',
+    '<a href="#section">section</a>',
+    '<a href="mailto:test@example.com">mail</a>'
+  ].join("");
+
+  const rewritten = rewriteHtml(html, new URL("https://example.com/docs/page.html"));
+
+  assert.match(rewritten, /href="\/proxy\?url=https%3A%2F%2Fexample\.com%2Fassets%2Fapp\.css"/);
+  assert.match(rewritten, /src="\/proxy\?url=https%3A%2F%2Fcdn\.example\.com%2Fapp\.js"/);
+  assert.match(rewritten, /action="\/proxy\?url=https%3A%2F%2Fexample\.com%2Fsubmit"/);
+  assert.match(rewritten, /\/proxy\?url=https%3A%2F%2Fexample\.com%2Fsmall\.png 1x/);
+  assert.match(rewritten, /url\(\/proxy\?url=https%3A%2F%2Fexample\.com%2Fbg\.png\)/);
+  assert.match(rewritten, /href="#section"/);
+  assert.match(rewritten, /href="mailto:test@example.com"/);
+});
+
+test("rewrites CSS URLs through the proxy", () => {
+  const css = [
+    '@import "./theme.css";',
+    "body { background: url('../img/bg.png'); }",
+    "span { background: url(data:image/png;base64,abc); }"
+  ].join("\n");
+
+  const rewritten = rewriteCss(css, new URL("https://example.com/assets/app.css"));
+
+  assert.match(rewritten, /@import "\/proxy\?url=https%3A%2F%2Fexample\.com%2Fassets%2Ftheme\.css"/);
+  assert.match(rewritten, /url\('\/proxy\?url=https%3A%2F%2Fexample\.com%2Fimg%2Fbg\.png'\)/);
+  assert.match(rewritten, /url\(data:image\/png;base64,abc\)/);
 });

@@ -23,8 +23,15 @@ const HOP_BY_HOP_HEADERS = new Set([
 ]);
 
 const BLOCKED_RESPONSE_HEADERS = new Set([
+  "content-security-policy",
+  "content-security-policy-report-only",
   "set-cookie",
   "set-cookie2"
+]);
+
+const REWRITABLE_CONTENT_TYPES = new Set([
+  "text/css",
+  "text/html"
 ]);
 
 class HttpError extends Error {
@@ -201,6 +208,161 @@ function sanitizeResponseHeaders(headers) {
   return output;
 }
 
+function getContentType(headers) {
+  const contentType = headers["content-type"];
+  if (!contentType || Array.isArray(contentType)) {
+    return "";
+  }
+
+  return contentType.split(";")[0].trim().toLowerCase();
+}
+
+function shouldRewriteBody(req, upstreamRes) {
+  if (req.method !== "GET") {
+    return false;
+  }
+
+  const contentEncoding = upstreamRes.headers["content-encoding"];
+  if (contentEncoding && contentEncoding !== "identity") {
+    return false;
+  }
+
+  return REWRITABLE_CONTENT_TYPES.has(getContentType(upstreamRes.headers));
+}
+
+function isProxyableUrl(value) {
+  if (!value) {
+    return false;
+  }
+
+  const trimmed = value.trim();
+  if (
+    trimmed === "" ||
+    trimmed.startsWith("#") ||
+    trimmed.startsWith("//") === false && /^[a-z][a-z0-9+.-]*:/i.test(trimmed) &&
+      !trimmed.toLowerCase().startsWith("http:") &&
+      !trimmed.toLowerCase().startsWith("https:")
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+function toProxiedUrl(value, baseUrl, proxyPath = "/proxy") {
+  if (!isProxyableUrl(value)) {
+    return value;
+  }
+
+  let absoluteUrl;
+  try {
+    absoluteUrl = new URL(value.trim(), baseUrl);
+  } catch {
+    return value;
+  }
+
+  if (absoluteUrl.protocol !== "http:" && absoluteUrl.protocol !== "https:") {
+    return value;
+  }
+
+  return `${proxyPath}?url=${encodeURIComponent(absoluteUrl.href)}`;
+}
+
+function rewriteSrcset(value, baseUrl, proxyPath) {
+  return value
+    .split(",")
+    .map((candidate) => {
+      const trimmed = candidate.trim();
+      if (!trimmed) {
+        return candidate;
+      }
+
+      const parts = trimmed.split(/\s+/);
+      const rewritten = toProxiedUrl(parts[0], baseUrl, proxyPath);
+      return [rewritten, ...parts.slice(1)].join(" ");
+    })
+    .join(", ");
+}
+
+function rewriteCss(css, baseUrl, proxyPath = "/proxy") {
+  return css
+    .replace(/url\(\s*(["']?)(.*?)\1\s*\)/gis, (_match, quote, rawUrl) => {
+      const rewritten = toProxiedUrl(rawUrl, baseUrl, proxyPath);
+      return `url(${quote}${rewritten}${quote})`;
+    })
+    .replace(/(@import\s+)(["'])(.*?)\2/gis, (_match, prefix, quote, rawUrl) => {
+      const rewritten = toProxiedUrl(rawUrl, baseUrl, proxyPath);
+      return `${prefix}${quote}${rewritten}${quote}`;
+    });
+}
+
+function rewriteHtml(html, baseUrl, proxyPath = "/proxy") {
+  let output = html.replace(
+    /(\s(?:href|src|action|poster|data-src|data-href)\s*=\s*)(["'])(.*?)\2/gis,
+    (_match, prefix, quote, rawUrl) => {
+      return `${prefix}${quote}${toProxiedUrl(rawUrl, baseUrl, proxyPath)}${quote}`;
+    }
+  );
+
+  output = output.replace(
+    /(\s(?:srcset|data-srcset)\s*=\s*)(["'])(.*?)\2/gis,
+    (_match, prefix, quote, rawValue) => {
+      return `${prefix}${quote}${rewriteSrcset(rawValue, baseUrl, proxyPath)}${quote}`;
+    }
+  );
+
+  output = output.replace(
+    /(\sstyle\s*=\s*)(["'])(.*?)\2/gis,
+    (_match, prefix, quote, rawStyle) => {
+      return `${prefix}${quote}${rewriteCss(rawStyle, baseUrl, proxyPath)}${quote}`;
+    }
+  );
+
+  output = output.replace(
+    /(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi,
+    (_match, openTag, css, closeTag) => {
+      return `${openTag}${rewriteCss(css, baseUrl, proxyPath)}${closeTag}`;
+    }
+  );
+
+  return output;
+}
+
+function rewriteBody(body, contentType, baseUrl) {
+  if (contentType === "text/html") {
+    return rewriteHtml(body, baseUrl);
+  }
+
+  if (contentType === "text/css") {
+    return rewriteCss(body, baseUrl);
+  }
+
+  return body;
+}
+
+function collectResponseBody(upstreamRes, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let transferred = 0;
+
+    upstreamRes.on("data", (chunk) => {
+      transferred += chunk.length;
+      if (transferred > maxBytes) {
+        upstreamRes.destroy(new HttpError(413, "Upstream response exceeded the size limit"));
+        return;
+      }
+
+      chunks.push(chunk);
+    });
+
+    upstreamRes.on("end", () => {
+      resolve(Buffer.concat(chunks));
+    });
+
+    upstreamRes.on("error", reject);
+  });
+}
+
 function resolveRedirectUrl(location, currentUrl) {
   try {
     return new URL(location, currentUrl);
@@ -285,6 +447,7 @@ async function proxyRequest(req, res, config = getConfig()) {
   const incomingUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
   const target = parseTargetUrl(incomingUrl.searchParams.get("url"));
   const upstreamRes = await requestUpstream(target, req, config);
+  const contentType = getContentType(upstreamRes.headers);
 
   const headers = sanitizeResponseHeaders(upstreamRes.headers);
   headers["x-proxy-target"] = target.origin;
@@ -295,13 +458,26 @@ async function proxyRequest(req, res, config = getConfig()) {
     throw new HttpError(413, "Upstream response is too large");
   }
 
-  res.writeHead(upstreamRes.statusCode || 502, headers);
-
   if (req.method === "HEAD") {
+    res.writeHead(upstreamRes.statusCode || 502, headers);
     upstreamRes.resume();
     res.end();
     return;
   }
+
+  if (shouldRewriteBody(req, upstreamRes)) {
+    const body = await collectResponseBody(upstreamRes, config.maxBytes);
+    const rewrittenBody = rewriteBody(body.toString("utf8"), contentType, target);
+    const output = Buffer.from(rewrittenBody, "utf8");
+
+    delete headers["content-length"];
+    headers["content-length"] = String(output.length);
+    res.writeHead(upstreamRes.statusCode || 502, headers);
+    res.end(output);
+    return;
+  }
+
+  res.writeHead(upstreamRes.statusCode || 502, headers);
 
   let transferred = 0;
   upstreamRes.on("data", (chunk) => {
@@ -368,5 +544,7 @@ module.exports = {
   isBlockedIp,
   parseTargetUrl,
   proxyRequest,
+  rewriteCss,
+  rewriteHtml,
   resolvePublicAddress
 };

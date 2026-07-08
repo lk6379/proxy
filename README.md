@@ -29,7 +29,6 @@ Build and run with Docker Compose:
 docker compose up -d --build
 ```
 
-The Compose file maps the service to `127.0.0.1:6000`, so it is only exposed
 The Compose file maps host port `80` to container port `6000`, so the service
 is available on the host's HTTP port. Use your cloud security group or firewall
 to restrict access.
@@ -63,10 +62,23 @@ Environment variables:
 - Supports `GET` and `HEAD`.
 - Supports only `http://` and `https://` targets.
 - Streams upstream responses instead of buffering whole files.
+- Rewrites common HTML resource links through `/proxy?url=...`.
+- Rewrites CSS `url(...)` and `@import` links through `/proxy?url=...`.
 - Follows redirects up to `MAX_REDIRECTS`.
 - Strips request `Cookie` and `Authorization` headers.
 - Strips response `Set-Cookie` headers.
 - Blocks loopback, private, link-local, carrier-grade NAT, multicast, and IPv6 local ranges.
+
+## Web Page Proxy Limits
+
+HTML and CSS rewriting is best-effort. It handles common static links such as
+`href`, `src`, `action`, `srcset`, inline `style`, `<style>`, CSS `url(...)`,
+and CSS `@import`.
+
+It does not fully emulate a browser-side reverse proxy. Complex sites can still
+break when they build URLs in JavaScript, use strict client-side security
+checks, depend on cookies/login state, use WebSockets, or fetch APIs from
+runtime-generated URLs.
 
 ## Example Nginx Reverse Proxy
 
