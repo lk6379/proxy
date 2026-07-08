@@ -10,6 +10,8 @@ services:
       MAX_BYTES: "1073741824"
       REQUEST_TIMEOUT_MS: "30000"
       MAX_REDIRECTS: "5"
+      DNS_SERVERS: "1.1.1.1,8.8.8.8,223.5.5.5,119.29.29.29"
+      DIRECT_HOSTS: "open.weixin.qq.com,res.wx.qq.com"
     ports:
       - "80:6000"
     healthcheck:

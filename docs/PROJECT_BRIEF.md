@@ -43,21 +43,37 @@ http://server/proxy?url=https%3A%2F%2Fexample.com%2Fpath
 
 - `GET /proxy?url=...`
 - `HEAD /proxy?url=...`
+- 支持 `POST`、`PUT`、`PATCH`、`DELETE` 和 `OPTIONS` 请求代理。
+- 支持请求体转发，可处理简单表单登录和 JSON API 请求。
 - `GET /healthz`
 - 支持 HTTP 和 HTTPS 上游目标。
 - 支持按配置限制次数的重定向跟随。
 - 支持最大响应大小限制，且流式响应也会被限制。
 - 支持请求超时配置。
-- 支持 DNS 查询重试，降低 Docker 内部 DNS 偶发失败的影响。
+- 支持 DNS 查询重试和可配置兜底 DNS 服务器，降低 Docker 内部 DNS 偶发失败的影响。
 - 错误响应包含稳定的 `code` 字段，便于排查和自动化处理。
 - 每个请求都会输出一行结构化 JSON 日志，便于通过 `docker logs` 排查问题。
 - DNS 解析后会拦截私有、内网、本地和 link-local 地址。
 - 上游请求会固定使用已经通过检查的解析地址，降低 DNS rebinding 风险。
-- 请求头会剥离 `Cookie` 和 `Authorization`。
+- 浏览器请求头中的 `Cookie` 会被替换为服务端 Cookie Jar 中匹配的上游
+  Cookie。
 - 响应头会剥离 `Set-Cookie` 和 Content Security Policy 相关头。
 - 对常见 HTML 资源属性做 best-effort 重写。
 - 对 CSS `url(...)` 和 `@import` 做 best-effort 重写。
+- 对上游 `Location` 跳转响应头做重写，让浏览器继续留在代理入口下。
+- 使用服务端内存 Cookie Jar 保存上游 `Set-Cookie`，后续同站请求自动带上
+  匹配 Cookie。
 - 对由代理页面触发的相对路径请求，可以通过 `Referer` 推断上游目标。
+- 记录已访问页面的本地路径到上游 origin 的映射，让 `/sign_in` 这类前端
+  history 路径可以继续回源。
+- 向 HTML 注入轻量运行时补丁，代理常见动态 `fetch`、`XMLHttpRequest`、
+  `EventSource`、`WebSocket`、动态 `script.src`/`iframe.src`/`img.src`
+  等 DOM 资源 URL 和 history 导航 URL。
+- 支持 `DIRECT_HOSTS` 直连例外，默认让微信登录相关域名保持真实 origin，
+  以便二维码 iframe 和 postMessage 校验正常工作。
+- 对第三方登录组件的 `redirect_uri` 做运行时修正，尽量把本地代理 origin
+  还原为上游站点 origin。
+- 支持 WebSocket upgrade 代理。
 - 提供 Dockerfile 和 Compose 部署，默认映射宿主机 `80` 端口。
 - 使用 Node.js 内置测试框架编写单元测试。
 
@@ -67,9 +83,12 @@ http://server/proxy?url=https%3A%2F%2Fexample.com%2Fpath
 - JavaScript 运行时动态拼接出来的 URL 目前不会被重写。
 - Referer 推断只能处理浏览器带有有效 `/proxy?url=...` Referer 的请求；
   直接刷新本地 `/sign_in`、`/api/...` 等路径仍然无法知道真实上游。
-- 不支持 WebSocket。
-- 不支持 POST、PUT、PATCH、DELETE 和表单提交代理。
-- 明确不支持登录流程和 Cookie Session。
+- 登录流程是 best-effort：简单 Cookie Session 可以工作，但复杂 OAuth、
+  WebAuthn、验证码、强反爬和依赖浏览器特殊能力的登录仍然可能失败。
+- 二维码登录是 best-effort：普通二维码图片/API、轮询、SSE、WebSocket
+  状态通道有代理支持，但第三方 App 回调和强校验流程仍然可能失败。
+- Cookie Jar 当前只保存在内存中，服务重启后登录态会丢失。
+- 当前不支持为多个代理使用者隔离 Cookie Jar。
 - 为了让代理后的资源正常加载，会剥离 CSP；这有利于浏览，但不等价于
   上游网站原本的安全模型。
 - 流式响应不会被重写；只有 `text/html` 和 `text/css` 会被缓冲并重写。
@@ -79,8 +98,6 @@ http://server/proxy?url=https%3A%2F%2Fexample.com%2Fpath
 
 ### 高优先级
 
-- 当重定向次数达到上限，或未来支持关闭自动重定向时，需要重写返回给
-  客户端的 `Location` 响应头。
 - 增加集成测试。可以使用“本地 public-address 测试上游”，或重构 DNS
   解析逻辑，让代理行为不依赖外部网络也能测试。
 - 针对 Referer 回源能力增加更完整的集成测试，覆盖 `/_next/...`、`/api/...`

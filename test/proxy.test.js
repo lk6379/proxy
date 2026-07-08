@@ -1,6 +1,9 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { createHash, randomBytes } = require("node:crypto");
+const http = require("node:http");
+const net = require("node:net");
 const { test } = require("node:test");
 
 const {
@@ -26,6 +29,44 @@ function listen(server) {
       const address = server.address();
       resolve(`http://127.0.0.1:${address.port}`);
     });
+  });
+}
+
+function requestWithMethod(url, method) {
+  return new Promise((resolve, reject) => {
+    const request = http.request(url, { method }, (response) => {
+      const chunks = [];
+
+      response.on("data", (chunk) => {
+        chunks.push(chunk);
+      });
+
+      response.on("end", () => {
+        resolve({
+          statusCode: response.statusCode,
+          body: Buffer.concat(chunks).toString("utf8")
+        });
+      });
+    });
+
+    request.on("error", reject);
+    request.end();
+  });
+}
+
+function readUntil(socket, marker) {
+  return new Promise((resolve, reject) => {
+    let output = "";
+
+    socket.on("data", (chunk) => {
+      output += chunk.toString("latin1");
+      if (output.includes(marker)) {
+        resolve(output);
+      }
+    });
+
+    socket.on("error", reject);
+    socket.on("end", () => resolve(output));
   });
 }
 
@@ -60,11 +101,13 @@ test("parses only http and https target URLs", () => {
 test("parses DNS retry configuration", () => {
   const config = getConfig({
     DNS_LOOKUP_ATTEMPTS: "4",
-    DNS_RETRY_DELAY_MS: "250"
+    DNS_RETRY_DELAY_MS: "250",
+    DNS_SERVERS: "1.1.1.1, 8.8.8.8"
   });
 
   assert.equal(config.dnsLookupAttempts, 4);
   assert.equal(config.dnsRetryDelayMs, 250);
+  assert.deepEqual(config.dnsServers, ["1.1.1.1", "8.8.8.8"]);
 });
 
 test("serves health check", async () => {
@@ -101,12 +144,13 @@ test("rejects unsupported methods", async () => {
   const baseUrl = await listen(server);
 
   try {
-    const response = await fetch(`${baseUrl}/proxy?url=${encodeURIComponent("https://example.com")}`, {
-      method: "POST"
-    });
-    assert.equal(response.status, 405);
-    assert.deepEqual(await response.json(), {
-      error: "Only GET and HEAD are supported",
+    const response = await requestWithMethod(
+      `${baseUrl}/proxy?url=${encodeURIComponent("https://example.com")}`,
+      "TRACE"
+    );
+    assert.equal(response.statusCode, 405);
+    assert.deepEqual(JSON.parse(response.body), {
+      error: "Unsupported HTTP method",
       code: "method_not_allowed"
     });
   } finally {
@@ -206,6 +250,26 @@ test("rewrites HTML resource attributes through the proxy", () => {
   assert.match(rewritten, /url\(\/proxy\?url=https%3A%2F%2Fexample\.com%2Fbg\.png\)/);
   assert.match(rewritten, /href="#section"/);
   assert.match(rewritten, /href="mailto:test@example.com"/);
+  assert.match(rewritten, /data-proxy-runtime/);
+  assert.match(rewritten, /HTMLScriptElement/);
+  assert.match(rewritten, /setAttribute/);
+  assert.match(rewritten, /WxLogin/);
+  assert.match(rewritten, /redirect_uri/);
+});
+
+test("leaves direct third-party login hosts unproxied", () => {
+  const html = [
+    '<script src="https://res.wx.qq.com/connect/zh_CN/htmledition/js/wxLogin.js"></script>',
+    '<iframe src="https://open.weixin.qq.com/connect/qrconnect?appid=x"></iframe>',
+    '<script src="https://cdn.example.com/app.js"></script>'
+  ].join("");
+
+  const rewritten = rewriteHtml(html, new URL("https://chat.deepseek.com/sign_in"));
+
+  assert.match(rewritten, /src="https:\/\/res\.wx\.qq\.com\/connect\/zh_CN\/htmledition\/js\/wxLogin\.js"/);
+  assert.match(rewritten, /src="https:\/\/open\.weixin\.qq\.com\/connect\/qrconnect\?appid=x"/);
+  assert.match(rewritten, /src="\/proxy\?url=https%3A%2F%2Fcdn\.example\.com%2Fapp\.js"/);
+  assert.match(rewritten, /"directHosts":\["open\.weixin\.qq\.com","res\.wx\.qq\.com"\]/);
 });
 
 test("rewrites CSS URLs through the proxy", () => {
@@ -220,4 +284,173 @@ test("rewrites CSS URLs through the proxy", () => {
   assert.match(rewritten, /@import "\/proxy\?url=https%3A%2F%2Fexample\.com%2Fassets%2Ftheme\.css"/);
   assert.match(rewritten, /url\('\/proxy\?url=https%3A%2F%2Fexample\.com%2Fimg%2Fbg\.png'\)/);
   assert.match(rewritten, /url\(data:image\/png;base64,abc\)/);
+});
+
+test("proxies login POSTs with server-side cookies and rewritten redirects", async () => {
+  let loginBody = "";
+  let dashboardCookie = "";
+  const upstream = http.createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/login") {
+      req.on("data", (chunk) => {
+        loginBody += chunk;
+      });
+
+      req.on("end", () => {
+        res.writeHead(302, {
+          location: "/dashboard",
+          "set-cookie": "session=abc123; Path=/; HttpOnly"
+        });
+        res.end();
+      });
+      return;
+    }
+
+    if (req.method === "GET" && req.url === "/dashboard") {
+      dashboardCookie = req.headers.cookie || "";
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("<h1>dashboard</h1>");
+      return;
+    }
+
+    res.writeHead(404);
+    res.end("missing");
+  });
+
+  const upstreamBaseUrl = await listen(upstream);
+  const upstreamPort = new URL(upstreamBaseUrl).port;
+  const server = createTestServer({
+    resolveAddress: () => ({ address: "127.0.0.1", family: 4 })
+  });
+  const baseUrl = await listen(server);
+
+  try {
+    const loginTarget = `http://public.test:${upstreamPort}/login`;
+    const loginResponse = await fetch(`${baseUrl}/proxy?url=${encodeURIComponent(loginTarget)}`, {
+      method: "POST",
+      body: "username=a&password=b",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: baseUrl,
+        referer: `${baseUrl}/proxy?url=${encodeURIComponent(loginTarget)}`
+      },
+      redirect: "manual"
+    });
+
+    assert.equal(loginResponse.status, 302);
+    assert.equal(loginResponse.headers.get("set-cookie"), null);
+    assert.equal(
+      loginResponse.headers.get("location"),
+      `/proxy?url=${encodeURIComponent(`http://public.test:${upstreamPort}/dashboard`)}`
+    );
+
+    const dashboardResponse = await fetch(`${baseUrl}${loginResponse.headers.get("location")}`);
+    assert.equal(dashboardResponse.status, 200);
+    assert.match(await dashboardResponse.text(), /<h1>dashboard<\/h1>/);
+    assert.equal(loginBody, "username=a&password=b");
+    assert.equal(dashboardCookie, "session=abc123");
+  } finally {
+    await close(server);
+    await close(upstream);
+  }
+});
+
+test("maps history-style local paths back to the upstream origin", async () => {
+  let qrRequestUrl = "";
+  const upstream = http.createServer((req, res) => {
+    if (req.url === "/sign_in") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("<html><head></head><body>sign in</body></html>");
+      return;
+    }
+
+    if (req.url === "/api/qr-code") {
+      qrRequestUrl = req.url;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ qr: "ok" }));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end("missing");
+  });
+
+  const upstreamBaseUrl = await listen(upstream);
+  const upstreamPort = new URL(upstreamBaseUrl).port;
+  const server = createTestServer({
+    resolveAddress: () => ({ address: "127.0.0.1", family: 4 })
+  });
+  const baseUrl = await listen(server);
+
+  try {
+    const pageTarget = `http://public.test:${upstreamPort}/sign_in`;
+    const pageResponse = await fetch(`${baseUrl}/proxy?url=${encodeURIComponent(pageTarget)}`);
+    assert.equal(pageResponse.status, 200);
+    assert.match(await pageResponse.text(), /data-proxy-runtime/);
+
+    const qrResponse = await fetch(`${baseUrl}/api/qr-code`, {
+      headers: {
+        referer: `${baseUrl}/sign_in`
+      }
+    });
+
+    assert.equal(qrResponse.status, 200);
+    assert.deepEqual(await qrResponse.json(), { qr: "ok" });
+    assert.equal(qrRequestUrl, "/api/qr-code");
+  } finally {
+    await close(server);
+    await close(upstream);
+  }
+});
+
+test("proxies WebSocket upgrade requests", async () => {
+  let upstreamSocket;
+  const upstream = http.createServer();
+  upstream.on("upgrade", (req, socket) => {
+    upstreamSocket = socket;
+    const accept = createHash("sha1")
+      .update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+
+    socket.write([
+      "HTTP/1.1 101 Switching Protocols",
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      `Sec-WebSocket-Accept: ${accept}`,
+      "\r\n"
+    ].join("\r\n"));
+  });
+
+  const upstreamBaseUrl = await listen(upstream);
+  const upstreamPort = new URL(upstreamBaseUrl).port;
+  const server = createTestServer({
+    resolveAddress: () => ({ address: "127.0.0.1", family: 4 })
+  });
+  const baseUrl = await listen(server);
+  const proxyUrl = new URL(baseUrl);
+  const target = `http://public.test:${upstreamPort}/socket`;
+  const socket = net.createConnection(Number(proxyUrl.port), proxyUrl.hostname);
+
+  try {
+    const key = randomBytes(16).toString("base64");
+    socket.write([
+      `GET /proxy?url=${encodeURIComponent(target)} HTTP/1.1`,
+      `Host: ${proxyUrl.host}`,
+      "Connection: Upgrade",
+      "Upgrade: websocket",
+      `Sec-WebSocket-Key: ${key}`,
+      "Sec-WebSocket-Version: 13",
+      "\r\n"
+    ].join("\r\n"));
+
+    const response = await readUntil(socket, "\r\n\r\n");
+    assert.match(response, /^HTTP\/1\.1 101 Switching Protocols/i);
+    assert.match(response, /sec-websocket-accept:/i);
+  } finally {
+    socket.destroy();
+    if (upstreamSocket) {
+      upstreamSocket.destroy();
+    }
+    await close(server);
+    await close(upstream);
+  }
 });

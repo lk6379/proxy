@@ -58,10 +58,12 @@ Environment variables:
 | `MAX_REDIRECTS` | `5` | Maximum followed redirects |
 | `DNS_LOOKUP_ATTEMPTS` | `3` | DNS lookup attempts before returning `dns_failed` |
 | `DNS_RETRY_DELAY_MS` | `100` | Base delay between DNS lookup retries |
+| `DNS_SERVERS` | `1.1.1.1,8.8.8.8,223.5.5.5,119.29.29.29` | Comma-separated fallback DNS servers used when system DNS lookup fails; set to an empty string to disable fallback DNS |
+| `DIRECT_HOSTS` | `open.weixin.qq.com,res.wx.qq.com` | Comma-separated hosts that should not be rewritten through the proxy, useful for third-party login iframes that require their real origin |
 
 ## Behavior
 
-- Supports `GET` and `HEAD`.
+- Supports `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, and `OPTIONS`.
 - Supports only `http://` and `https://` targets.
 - Returns JSON errors with stable `code` values.
 - Adds an `x-request-id` response header to every request.
@@ -69,10 +71,17 @@ Environment variables:
 - Streams upstream responses instead of buffering whole files.
 - Rewrites common HTML resource links through `/proxy?url=...`.
 - Rewrites CSS `url(...)` and `@import` links through `/proxy?url=...`.
+- Rewrites upstream redirect `Location` headers through `/proxy?url=...`.
 - Infers same-origin relative requests from a `/proxy?url=...` `Referer` header.
+- Remembers proxied page paths so history-style local URLs such as `/sign_in` can keep resolving back to the upstream site.
+- Injects a small runtime patch into HTML pages to proxy common dynamic `fetch`, `XMLHttpRequest`, `EventSource`, `WebSocket`, DOM resource URLs such as dynamic `script.src`/`iframe.src`/`img.src`, and history navigation URLs.
+- Leaves configured `DIRECT_HOSTS` untouched so third-party login widgets such as WeChat QR login can keep their real iframe/script origin.
+- Normalizes third-party login `redirect_uri` values from the local proxy origin back to the upstream origin when possible.
+- Proxies WebSocket upgrade requests.
 - Follows redirects up to `MAX_REDIRECTS`.
-- Retries transient DNS lookup failures before returning `dns_failed`.
-- Strips request `Cookie` and `Authorization` headers.
+- Stores upstream cookies in an in-memory server-side cookie jar and sends matching cookies on later upstream requests.
+- Retries transient DNS lookup failures, then tries configured fallback DNS servers before returning `dns_failed`.
+- Strips browser request `Cookie` headers and replaces them with cookies from the server-side cookie jar.
 - Strips response `Set-Cookie` headers.
 - Blocks loopback, private, link-local, carrier-grade NAT, multicast, and IPv6 local ranges.
 
@@ -84,8 +93,18 @@ and CSS `@import`.
 
 It does not fully emulate a browser-side reverse proxy. Complex sites can still
 break when they build URLs in JavaScript, use strict client-side security
-checks, depend on cookies/login state, use WebSockets, or fetch APIs from
-runtime-generated URLs.
+checks, use WebSockets, depend on browser-only authentication APIs, or fetch
+APIs from runtime-generated URLs.
+
+Login flows are best-effort. The proxy supports form/API request bodies,
+server-side cookies, and rewritten redirects, which is enough for simple
+cookie-backed logins. Sites that rely on WebAuthn, strict anti-bot checks,
+complex OAuth flows, browser extension APIs, service workers, or heavily
+obfuscated runtime-generated URLs can still fail.
+
+QR-code login is also best-effort. Plain image/API QR codes, polling endpoints,
+SSE, and WebSocket status channels have proxy support, but third-party app
+callbacks and strict anti-bot checks can still break.
 
 For requests such as `/api/...` or `/_next/...` that are triggered by a proxied
 page, the proxy can infer the upstream origin from the request's `Referer`
